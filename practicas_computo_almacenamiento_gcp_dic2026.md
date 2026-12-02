@@ -85,10 +85,10 @@ gcloud services enable \
 # Operation "operations/acf.p2-..." finished successfully.
 ```
 
-Nos movemos a la carpeta de trabajo:
+Crea la carpeta de trabajo:
 
 ```bash
-cd ~/lab-computo
+mkdir -p ~/lab-computo && cd ~/lab-computo
 ```
 
 ---
@@ -115,7 +115,7 @@ PREEMPTIBLE=$(curl -fsS -H "$H" "$MD/instance/scheduling/preemptible")
 
 cat > /var/www/html/index.html <<HTML
 <html><body style="font-family:Calibri,Arial;margin:40px">
-<h1>Máster Cloud Computing e IA — Compute Engine</h1>
+<h1>Master Cloud Computing e IA : Compute Engine</h1>
 <ul>
   <li><b>VM:</b> $NOMBRE</li>
   <li><b>Zona:</b> $ZONA</li>
@@ -171,11 +171,6 @@ sleep 90 && curl -s http://$IP_WEB | sed 's/<[^>]*>/ /g' | tr -s ' '
 
 También puedes abrir `http://IP_WEB` en el navegador.
 
-**Depurar el startup script** (si la página no carga):
-
-```bash
-gcloud compute instances get-serial-port-output vm-web --zone=$ZONE | grep -i startup-script | tail -20
-```
 
 ### 1.4 Seguridad por Defecto: Shielded VM
 
@@ -428,37 +423,6 @@ gcloud storage buckets describe gs://$BUCKET_LAB-autoclass --format="yaml(autocl
 
 **Pregunta:** ¿cuándo elegirías Autoclass y cuándo un lifecycle a mano?
 
-### 2.7 Signed URL sin Claves (impersonación)
-
-Una **signed URL** da acceso temporal a un objeto privado a alguien sin cuenta de Google. La firmamos impersonando una SA, sin descargar ninguna clave:
-
-```bash
-# SA que firma y que puede leer objetos del bucket
-gcloud iam service-accounts create sa-firmante --display-name="Firma de signed URLs"
-export SA_FIRMA=sa-firmante@$PROJECT_ID.iam.gserviceaccount.com
-
-# Permiso de lectura SOLO sobre este bucket (binding a nivel de bucket)
-gcloud storage buckets add-iam-policy-binding gs://$BUCKET_LAB \
-    --member="serviceAccount:$SA_FIRMA" \
-    --role="roles/storage.objectViewer"
-
-# Tú puedes generar tokens y firmar como la SA
-gcloud iam service-accounts add-iam-policy-binding $SA_FIRMA \
-    --member="user:$ALUMNO" \
-    --role="roles/iam.serviceAccountTokenCreator"
-
-# Esperar ~1 minuto (propagación IAM) y firmar
-URL_FIRMADA=$(gcloud storage sign-url gs://$BUCKET_LAB/informe-2.txt \
-    --duration=10m \
-    --impersonate-service-account=$SA_FIRMA --region=$REGION --format="value(signed_url)")
-
-# El destinatario puede abrir esta URL sin iniciar sesión:
-curl -fsS "$URL_FIRMADA"
-# Output esperado: Versión 3
-
-# Pasados 10 minutos:
-# <Code>ExpiredToken</Code> o AccessDenied
-```
 
 ---
 
@@ -504,10 +468,20 @@ gcloud projects add-iam-policy-binding $PROJECT_ID \
     --condition=None
 
 # El service agent de Cloud Storage publica los eventos en Pub/Sub
-GCS_AGENT="$(gcloud storage service-agent --project=$PROJECT_ID)"
-gcloud projects add-iam-policy-binding $PROJECT_ID \
-    --member="serviceAccount:$GCS_AGENT" --role="roles/pubsub.publisher" \
-    --condition=None
+GCS_AGENT=$(
+  curl -fsS \
+    -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+    "https://storage.googleapis.com/storage/v1/projects/${PROJECT_ID}/serviceAccount" |
+  jq -er '.email_address | select(type == "string" and length > 0)'
+) && {
+  printf 'Agente de Cloud Storage: <%s>\n' "$GCS_AGENT"
+
+  gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+    --member="serviceAccount:${GCS_AGENT}" \
+    --role="roles/pubsub.publisher" \
+    --condition=None \
+    --format=none
+}
 ```
 
 | Identidad | Tipo | Rol | Ámbito |
@@ -516,11 +490,13 @@ gcloud projects add-iam-policy-binding $PROJECT_ID \
 | `sa-eventarc` | Gestionada por el usuario | `eventarc.eventReceiver` + `run.invoker` | Proyecto / servicio |
 | `service-…@gs-project-accounts…` | Service agent | `pubsub.publisher` | Proyecto |
 
+
 ### 3.3 Código de la Función
 
 ```bash
 mkdir -p ~/lab-computo/procesar-csv && cd ~/lab-computo/procesar-csv
 ```
+Edita el archivo main.py con nano o vi
 
 ```python
 # Archivo: ~/lab-computo/procesar-csv/main.py
@@ -599,11 +575,16 @@ Cloud Build necesita una identidad para construir la imagen desde el código fue
 ```bash
 gcloud iam service-accounts create sa-build-csv --display-name="Build de procesar-csv"
 SA_BUILD="sa-build-csv@$PROJECT_ID.iam.gserviceaccount.com"
+
+# Esperamos un par de minutos a la propagación de IAM
+
 gcloud projects add-iam-policy-binding "$PROJECT_ID" \
     --member="serviceAccount:$SA_BUILD" --role=roles/run.builder --condition=None
 ```
 
 ```bash
+cd ~/lab-computo/procesar-csv
+
 gcloud run deploy procesar-csv \
     --source . \
     --function=procesar_csv \
@@ -717,6 +698,7 @@ bq show --schema --format=prettyjson "$PROJECT_ID:lab_bq.us_states"
 bq head -n 5 "$PROJECT_ID:lab_bq.us_states"
 bq --project_id="$PROJECT_ID" --location=US query --use_legacy_sql=false \
     'SELECT COUNT(*) AS estados, COUNT(DISTINCT post_abbr) AS abreviaturas FROM lab_bq.us_states'
+
 # Resultado esperado: 50 estados y 50 abreviaturas distintas.
 ```
 
@@ -753,7 +735,9 @@ PARTITION BY DATE(start_time)
 CLUSTER BY subscriber_type
 AS
 SELECT trip_id, subscriber_type, start_time, duration_minutes, start_station_name
-FROM `bigquery-public-data.austin_bikeshare.bikeshare_trips`'
+FROM `bigquery-public-data.austin_bikeshare.bikeshare_trips`
+WHERE DATE(start_time) >= DATE "2023-01-01"
+  AND DATE(start_time) <  DATE "2024-01-01"'
 
 # Comparar bytes leídos con y sin filtro por la columna de partición
 bq --project_id="$PROJECT_ID" --location=US query --use_legacy_sql=false --dry_run '
@@ -818,61 +802,7 @@ FROM ML.PREDICT(MODEL lab_bq.modelo_pinguinos,
 
 ---
 
-## Cleanup y Mejores Prácticas
-
-### Cleanup de Recursos
-
-```bash
-cd ~
-
-# ─── Práctica 4: BigQuery ───
-bq rm -r -f -d $PROJECT_ID:lab_bq
-
-# ─── Práctica 3: Cloud Run functions ───
-gcloud eventarc triggers delete trg-procesar-csv --location=$REGION --quiet
-gcloud run services delete procesar-csv --region=$REGION --quiet
-
-# La imagen sigue almacenada tras borrar la función. Elimina solo su paquete.
-gcloud artifacts docker images delete \
-    "$REGION-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/procesar-csv" \
-    --delete-tags --quiet
-
-# ─── Prácticas 2 y 3: Cloud Storage (⚠ ELIMINA DATOS) ───
-for b in $BUCKET_LAB $BUCKET_LAB-autoclass $BUCKET_IN $BUCKET_OUT; do
-  gcloud storage rm --recursive gs://$b/ --quiet
-done
-# Nota: los objetos borrados quedan 7 días en soft delete (cobran almacenamiento).
-# Para buckets de laboratorio se puede desactivar antes de borrar:
-#   gcloud storage buckets update gs://$BUCKET_LAB --clear-soft-delete
-
-# ─── Service accounts ───
-for binding in 'sa-build-csv roles/run.builder' 'sa-eventarc roles/eventarc.eventReceiver'; do
-  read -r cuenta rol <<< "$binding"
-  gcloud projects remove-iam-policy-binding "$PROJECT_ID" \
-      --member="serviceAccount:$cuenta@$PROJECT_ID.iam.gserviceaccount.com" \
-      --role="$rol" --condition=None --quiet
-done
-for sa in sa-firmante sa-fn-procesar sa-eventarc sa-build-csv; do
-  gcloud iam service-accounts delete $sa@$PROJECT_ID.iam.gserviceaccount.com --quiet
-done
-# El agente de Storage es compartido. Solo si añadiste el rol para este lab
-# y ningún otro trigger lo usa, ejecuta las tres líneas siguientes sin el "# ".
-# gcloud projects remove-iam-policy-binding "$PROJECT_ID" \
-#     --member="serviceAccount:$(gcloud storage service-agent --project="$PROJECT_ID")" \
-#     --role=roles/pubsub.publisher --condition=None
-
-# ─── Práctica 1: Compute Engine (⚠ DESTRUYE DISCOS) ───
-gcloud compute instance-groups managed delete mig-web --zone=$ZONE --quiet
-gcloud compute instance-templates delete tpl-web --quiet
-gcloud compute instances delete vm-web vm-spot --zone=$ZONE --quiet
-gcloud compute snapshots delete snap-vm-web --quiet
-gcloud compute firewall-rules delete allow-http-lab --quiet
-
-# ─── Verificación final ───
-gcloud compute instances list
-gcloud run services list --region="$REGION"
-gcloud storage buckets list --format="value(name)"
-```
+## Comandos Útiles y Mejores Prácticas
 
 ### Comandos Útiles
 
@@ -935,11 +865,7 @@ bq ls -j -n 10                                   # últimos jobs
 4. Diseña la combinación de clases y reglas de lifecycle para logs que se consultan la primera semana y se guardan 5 años por normativa.
 5. En BigQuery, ¿qué tiene más impacto en el coste de una query: el número de filas devueltas o las columnas leídas?
 
-### Próximos Pasos
 
-1. **Load balancer HTTP(S)** delante del MIG con comprobaciones de salud
-2. **BigLake / Iceberg**: consultar desde BigQuery datos que viven en Cloud Storage
-3. **Terraform**: reconstruir todo este lab como código
 
 ---
 
@@ -952,20 +878,111 @@ Has recorrido los servicios core de cómputo y almacenamiento de Google Cloud co
 ✅ **Cloud Run functions + Eventarc**: pipeline orientado a eventos con service accounts de mínimo privilegio
 ✅ **BigQuery**: carga desde GCS, dry run, particionado, clustering y BigQuery ML
 
-### Recursos Adicionales
 
-- [Compute Engine: machine families](https://docs.cloud.google.com/compute/docs/machine-resource)
-- [Spot VMs](https://docs.cloud.google.com/compute/docs/instances/spot)
-- [Managed instance groups](https://docs.cloud.google.com/compute/docs/instance-groups)
-- [Cloud Storage: storage classes](https://docs.cloud.google.com/storage/docs/storage-classes)
-- [Object Lifecycle Management](https://docs.cloud.google.com/storage/docs/lifecycle)
-- [Soft delete](https://docs.cloud.google.com/storage/docs/soft-delete)
-- [gcloud storage (sustituto de gsutil)](https://docs.cloud.google.com/storage/docs/gsutil)
-- [Cloud Run: deploy from source](https://docs.cloud.google.com/run/docs/deploying-source-code)
-- [Trigger functions from Cloud Storage with Eventarc](https://docs.cloud.google.com/run/docs/tutorials/trigger-functions-storage)
-- [BigQuery: estimate query costs](https://docs.cloud.google.com/bigquery/docs/best-practices-costs)
-- [BigQuery: partitioned tables](https://docs.cloud.google.com/bigquery/docs/partitioned-tables)
-- [BigQuery ML](https://docs.cloud.google.com/bigquery/docs/bqml-introduction)
-- [Referencia de comandos gcloud](https://docs.cloud.google.com/sdk/gcloud/reference)
-- [Referencia de la CLI bq](https://docs.cloud.google.com/bigquery/docs/reference/bq-cli-reference)
-- [Cargar un CSV desde Cloud Storage](https://docs.cloud.google.com/bigquery/docs/loading-data-cloud-storage-csv)
+---
+
+## Práctica 5: Destrucción de Recursos y Comprobación de Costes
+
+Ejecuta esta práctica al terminar las consultas. Recupera las variables en Cloud Shell y comprueba el identificador que aparece en pantalla. Elige **una** vía: 5.1 si puedes dar de baja el proyecto completo, o 5.2 si necesitas conservarlo.
+
+```bash
+source ~/lab-computo/entorno.sh
+gcloud config set project "${PROJECT_ID:?Falta el proyecto del laboratorio}"
+gcloud projects describe "$PROJECT_ID" --format='table(projectId,name,projectNumber)'
+```
+
+
+### 5.1 Conservar el proyecto y eliminar los recursos de la práctica
+
+Ejecuta los bloques correspondientes a los ejercicios que completaste. Comprueba que los nombres coinciden con tus recursos, especialmente si el proyecto es compartido. Si aparece un error de permisos, queda pendiente el recurso indicado.
+
+**1. Detener los eventos y el cómputo.** Elimina primero el trigger para que la función deje de recibir eventos. Borra el grupo gestionado antes de las VMs independientes para que el grupo no reponga instancias.
+
+```bash
+gcloud eventarc triggers delete trg-procesar-csv --location="$REGION" --quiet
+gcloud run services delete procesar-csv --region="$REGION" --quiet
+
+gcloud compute instance-groups managed delete mig-web --zone="$ZONE" --quiet
+gcloud compute instance-templates delete tpl-web --quiet
+gcloud compute instances delete vm-web --zone="$ZONE" --quiet
+gcloud compute instances delete vm-spot --zone="$ZONE" --quiet
+gcloud compute snapshots delete snap-vm-web --quiet
+gcloud compute firewall-rules delete allow-http-lab --quiet
+```
+
+Si completaste el reto 1.6, el disco restaurado tiene un nombre que elegiste tú y existe independientemente del snapshot. Localízalo y bórralo tras comprobar su nombre y zona.
+
+```bash
+gcloud compute disks list --format='table(name,zone.basename(),sizeGb,users)'
+# Solo para el disco adicional del reto; sustituye ambos valores.
+# gcloud compute disks delete NOMBRE_DEL_DISCO --zone=ZONA_DEL_DISCO
+```
+
+**2. Eliminar los datos analíticos y la imagen.** El borrado recursivo de `lab_bq` incluye sus tablas y el modelo opcional. En Artifact Registry elimina el paquete de la función con sus versiones. El repositorio puede contener imágenes de otros servicios.
+
+```bash
+bq rm -r -f -d "$PROJECT_ID:lab_bq"
+REPO="$REGION-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy"
+gcloud artifacts docker images list "$REPO" --include-tags
+gcloud artifacts docker images delete "$REPO/procesar-csv" --delete-tags --quiet
+```
+
+**3. Eliminar los cuatro buckets y sus versiones.** Desactiva primero el borrado recuperable (*soft delete*) en cada bucket dedicado al laboratorio y espera a que se propague el cambio. El borrado recursivo sobre la URL del bucket elimina también sus versiones de objetos y el propio bucket.
+
+```bash
+for b in "$BUCKET_LAB" "$BUCKET_LAB-autoclass" "$BUCKET_IN" "$BUCKET_OUT"; do
+  if gcloud storage buckets update "gs://$b" --clear-soft-delete; then
+    sleep 35
+    gcloud storage rm --recursive "gs://$b"
+  fi
+done
+```
+
+Las generaciones borradas **antes** del cambio conservan su plazo original. También puede aparecer un cargo puntual por eliminación anticipada de objetos Nearline, Coldline o Archive usados en la práctica 2. [Borrado recuperable](https://docs.cloud.google.com/storage/docs/soft-delete) · [Duración mínima por clase](https://cloud.google.com/storage/pricing#early-delete)
+
+**4. Revisar los ficheros auxiliares del despliegue.** El despliegue desde código fuente puede dejar archivos en un bucket de staging compartido. Lista los buckets del proyecto y revisa los objetos del bucket de fuentes que corresponda. En un proyecto compartido, elimina únicamente los archivos que puedas atribuir al build de `procesar-csv`.
+
+```bash
+gcloud storage buckets list --project="$PROJECT_ID" --format='table(name,location)'
+# Sustituye por el bucket y el objeto identificados en el historial del build.
+# gcloud storage ls --recursive "gs://BUCKET_DE_FUENTES"
+# gcloud storage rm "gs://BUCKET_DE_FUENTES/RUTA_EXACTA_DEL_ARCHIVO"
+```
+
+**5. Retirar las identidades del laboratorio.**
+
+```bash
+# ─── Service accounts ───
+for binding in 'sa-build-csv roles/run.builder' 'sa-eventarc roles/eventarc.eventReceiver'; do
+  read -r cuenta rol <<< "$binding"
+  gcloud projects remove-iam-policy-binding "$PROJECT_ID" \
+      --member="serviceAccount:$cuenta@$PROJECT_ID.iam.gserviceaccount.com" \
+      --role="$rol" --condition=None --quiet
+done
+for sa in sa-firmante sa-fn-procesar sa-eventarc sa-build-csv; do
+  gcloud iam service-accounts delete $sa@$PROJECT_ID.iam.gserviceaccount.com --quiet
+done
+# El agente de Storage es compartido. Solo si añadiste el rol para este lab
+# y ningún otro trigger lo usa, ejecuta las tres líneas siguientes sin el "# ".
+# gcloud projects remove-iam-policy-binding "$PROJECT_ID" \
+#     --member="serviceAccount:$(gcloud storage service-agent --project="$PROJECT_ID")" \
+#     --role=roles/pubsub.publisher --condition=None
+```
+
+### 5.2 Verificar el cierre
+
+**Si conservaste el proyecto**, ejecuta este inventario. Comprueba que han desaparecido `mig-web`, sus VMs y discos, `vm-web`, `vm-spot`, `snap-vm-web`, la función, su trigger, el paquete `procesar-csv`, los cuatro buckets y el dataset `lab_bq`. En un proyecto compartido seguirán apareciendo recursos de otros ejercicios.
+
+```bash
+gcloud compute instance-groups managed list
+gcloud compute instances list
+gcloud compute disks list
+gcloud compute snapshots list
+gcloud eventarc triggers list --location="$REGION"
+gcloud run services list --region="$REGION"
+gcloud artifacts docker images list "$REGION-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy"
+gcloud storage buckets list --format='value(name)'
+bq ls --project_id="$PROJECT_ID"
+```
+
+**En ambos casos**, abre **Facturación → Informes**, filtra por el ID del proyecto y agrupa por servicio. Compara los días posteriores al cierre con el último día de práctica. Los datos de facturación llegan con retraso. Si aparecen costes en días de uso posteriores, identifica el servicio y revisa sus recursos o su política de retención. [Informes de Cloud Billing](https://docs.cloud.google.com/billing/docs/how-to/reports)
